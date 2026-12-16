@@ -27,7 +27,7 @@ ctk.set_default_color_theme("blue")
 # ==========================================
 # [설정] 버전 및 URL
 # ==========================================
-CURRENT_VERSION = 4.7
+CURRENT_VERSION = 4.8
 TARGET_EXE_NAME = "LunchPop_Master.exe"
 
 WEB_APP_URL = "https://script.google.com/macros/s/AKfycbzG_q6m1svwhZZny0DAz1s29qEGfVUO_gdnUOelX5QmIKPjTM8kvYjYhro_b7b_7w/exec"
@@ -78,6 +78,8 @@ past_logged_ids = set()      # 지난 주문 보류 로그를 이미 남긴 orde
 dashboard = None
 PRINTER_SETTING = "기본 프린터"
 MY_STORE_NAME = ""
+# 같은 주방(호실번호)으로 묶인 브랜드 목록 — 서버 getKitchen 응답. 비어 있으면 [MY_STORE_NAME]로 간주.
+KITCHEN_BRANDS = []
 
 # COM(시리얼) 프린터 통신 속도. 기기마다 다름 (대부분 9600, 카드단말기 겸용 기기 등은 더 빠름).
 # 목록에 없는 값도 설정창에서 직접 입력 가능.
@@ -148,6 +150,43 @@ def fetch_with_retry(url, params=None, retries=3, timeout=20):
             if i < retries - 1:
                 time.sleep(2 ** i)
     return None
+
+
+def fetch_kitchen_brands(store_name):
+    """store_name과 같은 주방코드(호실번호)로 묶인 브랜드 목록을 서버에서 조회.
+    실패하거나 구버전 GAS(getKitchen 미지원)면 [store_name] 반환."""
+    store_name = (store_name or "").strip()
+    if not store_name:
+        return []
+    try:
+        resp = requests.get(WEB_APP_URL, params={"action": "getKitchen", "storeName": store_name},
+                            timeout=10)
+        if resp.status_code == 200:
+            data = resp.json()
+            brands = [str(b).strip() for b in data.get("brands", []) if str(b).strip()]
+            if brands:
+                return brands
+    except Exception as e:
+        write_local_log(f"[WARN] 주방 브랜드 조회 실패: {e}")
+    return [store_name]
+
+
+def kitchen_brands():
+    return KITCHEN_BRANDS or ([MY_STORE_NAME] if MY_STORE_NAME else [])
+
+
+def kitchen_label():
+    """대시보드/목록 헤더용 표시 — 여러 브랜드면 'A + B'."""
+    return f"[ {' + '.join(kitchen_brands())} ]"
+
+
+def kitchen_notice(brands):
+    """설정 화면 안내 문구."""
+    if len(brands) > 1:
+        return "이 PC는 다음 브랜드 주문을 모두 출력합니다:\n· " + "\n· ".join(brands)
+    if brands:
+        return f"이 PC는 '{brands[0]}' 주문만 출력합니다."
+    return ""
 
 
 def set_autostart_registry(enable=True):
@@ -384,6 +423,12 @@ def select_store_ui():
     store_combo.pack(padx=20, pady=(8, 0), anchor="w")
     store_combo.set("로딩 중...")
 
+    # 같은 주방(호실번호) 브랜드 확인 — 2개 브랜드를 한 PC/프린터로 운영하는 매장용
+    kitchen_info = ctk.CTkLabel(card, text="", justify="left",
+                                font=ctk.CTkFont("맑은 고딕", 10),
+                                text_color="#2980b9")
+    kitchen_info.pack(anchor="w", padx=20, pady=(6, 0))
+
     ctk.CTkFrame(card, height=1, fg_color="#f0f0f0").pack(fill="x", padx=20, pady=16)
 
     # 프린터
@@ -433,12 +478,36 @@ def select_store_ui():
                                   height=46, corner_radius=10, state="disabled")
     confirm_btn.pack(fill="x", padx=20, pady=(16, 20))
 
+    _kitchen_job = {"id": None, "seq": 0}
+
+    def _refresh_kitchen_info(name):
+        _kitchen_job["seq"] += 1
+        seq = _kitchen_job["seq"]
+        kitchen_info.configure(text="같은 주방 브랜드 확인 중..." if name else "")
+        if not name:
+            return
+        def _bg():
+            brands = fetch_kitchen_brands(name)
+            def _apply():
+                if seq == _kitchen_job["seq"]:  # 그 사이 다른 매장을 고른 경우 무시
+                    kitchen_info.configure(text=kitchen_notice(brands))
+            try:
+                root.after(0, _apply)
+            except Exception:
+                pass
+        threading.Thread(target=_bg, daemon=True).start()
+
     def on_store_change(*_):
         val = store_combo.get().strip()
-        if val and val not in ("로딩 중...", ""):
+        valid = bool(val) and val not in ("로딩 중...", "")
+        if valid:
             confirm_btn.configure(state="normal", fg_color="#e74c3c", hover_color="#c0392b")
         else:
             confirm_btn.configure(state="disabled", fg_color="#bdc3c7", hover_color="#95a5a6")
+        # 타이핑 중 매 키마다 서버를 부르지 않도록 0.8초 디바운스
+        if _kitchen_job["id"]:
+            root.after_cancel(_kitchen_job["id"])
+        _kitchen_job["id"] = root.after(800, lambda: _refresh_kitchen_info(val if valid else ""))
 
     store_combo.bind("<<ComboboxSelected>>", on_store_change)
     store_combo.bind("<KeyRelease>", on_store_change)
@@ -552,8 +621,13 @@ def process_test_print(printer_override=None, baud_override=None):
     CMD_INIT = b'\x1B\x40'
     CMD_ALIGN_CENTER = b'\x1B\x61\x01'
     CMD_CUT = b'\x1D\x56\x42\x00'
+    brands = kitchen_brands()
+    brand_lines = ("이 프린터로 출력되는 브랜드\n" +
+                   "".join(f"- {_sanitize(b)}\n" for b in brands) + "\n") if brands else ""
     test_data = (CMD_INIT + CMD_ALIGN_CENTER +
-                 "\n[ KitchenPic 프린터 테스트 ]\n\n정상적으로 연결되었습니다.\n\n바쁜 일상이 좀 더 편해지도록, KitchenPic\n\n\n\n\n"
+                 ("\n[ KitchenPic 프린터 테스트 ]\n\n정상적으로 연결되었습니다.\n\n" +
+                  brand_lines +
+                  "바쁜 일상이 좀 더 편해지도록, KitchenPic\n\n\n\n\n")
                  .encode('cp949', errors='replace') + CMD_CUT)
     printer = printer_override or PRINTER_SETTING
     baud = baud_override if baud_override is not None else BAUD_SETTING
@@ -598,6 +672,8 @@ def _build_receipt_bytes(order, is_reprint=False):
     order_no = _sanitize(order.get('orderNo', ''))
     delivery_time = _sanitize(order.get('deliveryTime', ''))
     res_date = _sanitize(order.get('resDate', ''))
+    # 같은 주방에 브랜드가 여럿이면 주문마다 자기 브랜드명이 찍혀야 함
+    brand_name = _sanitize(order.get('storeName') or MY_STORE_NAME)
 
     reprint_tag = "[ 재출력 ]\n" if is_reprint else ""
     cook_time = ""
@@ -621,7 +697,7 @@ def _build_receipt_bytes(order, is_reprint=False):
         CMD_SIZE_NORMAL + CMD_ALIGN_LEFT +
         (f"{reprint_tag}"
          f"------------------------------------------\n"
-         f"[ {MY_STORE_NAME} ]\n"
+         f"[ {brand_name} ]\n"
          f"------------------------------------------\n"
          f"주문자: {customer_name}\n"
          f"주문번호: {order_no}\n"
@@ -905,7 +981,7 @@ class SmartDashboard:
         self.left_frame.pack(side="left", fill="both", expand=True)
 
         self.store_label = ctk.CTkLabel(
-            self.left_frame, text=f"[ {MY_STORE_NAME} ]",
+            self.left_frame, text=kitchen_label(),
             font=ctk.CTkFont("맑은 고딕", 9), text_color="#7f8c8d")
         self.store_label.pack(anchor="w")
 
@@ -975,6 +1051,20 @@ class SmartDashboard:
                 self.sync_label.configure(text="서버 오류", text_color="#e74c3c")
             else:
                 self.sync_label.configure(text="연결 중...", text_color="#e67e22")
+
+    def refresh_kitchen_brands(self):
+        """같은 주방 브랜드 목록을 백그라운드로 조회해 대시보드 라벨 갱신."""
+        name = MY_STORE_NAME
+        def _bg():
+            brands = fetch_kitchen_brands(name)
+            if name != MY_STORE_NAME:
+                return  # 조회 중 매장이 바뀜
+            KITCHEN_BRANDS[:] = brands
+            try:
+                self.root.after(0, lambda: self.store_label.configure(text=kitchen_label()))
+            except Exception:
+                pass
+        threading.Thread(target=_bg, daemon=True).start()
 
     def update_counts(self, total, done, pending):
         self.info_label.configure(
@@ -1136,14 +1226,18 @@ class SmartDashboard:
                 return
             PRINTER_SETTING = cb.get()
             BAUD_SETTING = new_baud
+            store_changed = new_store != MY_STORE_NAME
             MY_STORE_NAME = new_store
+            if store_changed:
+                KITCHEN_BRANDS.clear()  # 새 매장 기준으로 다시 조회
             CONFIG["storeName"] = MY_STORE_NAME
             CONFIG["printer"] = PRINTER_SETTING
             CONFIG["baudrate"] = BAUD_SETTING
             CONFIG["autostart"] = av.get()
             if save_config(CONFIG):
                 set_autostart_registry(av.get())
-                self.store_label.configure(text=f"[ {MY_STORE_NAME} ]")
+                self.store_label.configure(text=kitchen_label())
+                self.refresh_kitchen_brands()
                 messagebox.showinfo("완료", "설정이 저장되었습니다.", parent=win)
                 win.destroy()
             else:
@@ -1162,6 +1256,37 @@ class SmartDashboard:
                                     font=("맑은 고딕", 11), width=28, state="normal")
         store_entry.pack(anchor="w", padx=PAD)
         store_entry.set(MY_STORE_NAME)
+
+        kitchen_info_s = ctk.CTkLabel(scroll_s, text=kitchen_notice(kitchen_brands()),
+                                      justify="left", font=ctk.CTkFont("맑은 고딕", 10),
+                                      text_color="#2980b9")
+        kitchen_info_s.pack(anchor="w", padx=PAD, pady=(6, 0))
+        _kjob = {"id": None, "seq": 0}
+
+        def _on_store_entry_change(*_):
+            name = store_entry.get().strip()
+            if _kjob["id"]:
+                win.after_cancel(_kjob["id"])
+            def _go():
+                _kjob["seq"] += 1
+                seq = _kjob["seq"]
+                kitchen_info_s.configure(text="같은 주방 브랜드 확인 중..." if name else "")
+                if not name:
+                    return
+                def _bg():
+                    brands = fetch_kitchen_brands(name)
+                    def _apply():
+                        if seq == _kjob["seq"]:
+                            kitchen_info_s.configure(text=kitchen_notice(brands))
+                    try:
+                        win.after(0, _apply)
+                    except Exception:
+                        pass
+                threading.Thread(target=_bg, daemon=True).start()
+            _kjob["id"] = win.after(800, _go)
+
+        store_entry.bind("<<ComboboxSelected>>", _on_store_entry_change)
+        store_entry.bind("<KeyRelease>", _on_store_entry_change)
 
         def _load_stores_bg():
             try:
@@ -1318,7 +1443,7 @@ class SmartDashboard:
         hdr = ctk.CTkFrame(self.list_win, fg_color="#1a1a2e", corner_radius=0, height=44)
         hdr.pack(fill="x")
         hdr.pack_propagate(False)
-        ctk.CTkLabel(hdr, text=f"오늘의 주문 현황  [ {MY_STORE_NAME} ]",
+        ctk.CTkLabel(hdr, text=f"오늘의 주문 현황  {kitchen_label()}",
                       font=ctk.CTkFont("맑은 고딕", 11, "bold"),
                       text_color="white").pack(side="left", padx=14)
 
@@ -1394,8 +1519,10 @@ class SmartDashboard:
                           text=f"[{o.get('orderNo', '')[-4:]}] {o.get('customerName', '')}",
                           font=ctk.CTkFont("맑은 고딕", 10, "bold"),
                           text_color="#2c3e50").pack(anchor="w")
+            brand_prefix = (f"{o.get('storeName', '')} · "
+                            if len(kitchen_brands()) > 1 and o.get('storeName') else "")
             ctk.CTkLabel(info,
-                          text=f"{o.get('menuName', '')[:20]}  |  {o.get('deliveryTime', '')}",
+                          text=f"{brand_prefix}{o.get('menuName', '')[:20]}  |  {o.get('deliveryTime', '')}",
                           font=ctk.CTkFont("맑은 고딕", 9),
                           text_color="#7f8c8d").pack(anchor="w")
 
@@ -1478,6 +1605,7 @@ if __name__ == '__main__':
     set_autostart_registry(CONFIG.get("autostart", True))
 
     dashboard = SmartDashboard()
+    dashboard.refresh_kitchen_brands()
     _polling_thread = threading.Thread(target=run_auto_printer, daemon=True)
     _polling_thread.start()
     threading.Thread(target=run_thread_watchdog, daemon=True).start()
