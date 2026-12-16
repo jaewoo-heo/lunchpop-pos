@@ -23,7 +23,7 @@ import serial
 ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
 
-BACKUP_VERSION = "1.1"
+BACKUP_VERSION = "1.2"
 WEB_APP_URL = "https://script.google.com/macros/s/AKfycbzG_q6m1svwhZZny0DAz1s29qEGfVUO_gdnUOelX5QmIKPjTM8kvYjYhro_b7b_7w/exec"
 # Master와 동일한 공유 인증 키. STRICT 모드에서도 이 도구가 계속 동작하도록 함.
 API_KEY = "7d7bcc91e8ba535b5c7d43ed4b81c9865141ad2d15a52e17"
@@ -390,8 +390,11 @@ class BackupApp:
 
     def _populate_list(self):
         self.listbox.delete(0, tk.END)
+        # 같은 주방(호실번호)으로 묶인 매장은 다른 브랜드 주문도 함께 조회되므로 브랜드명 표시
+        multi_brand = len({o.get('storeName', '') for o in self.orders}) > 1
         for o in self.orders:
-            label = (f"{o.get('orderNo', '')}  |  {o.get('customerName', '')}  |  "
+            brand = f"[{o.get('storeName', '')}]  " if multi_brand else ""
+            label = (f"{brand}{o.get('orderNo', '')}  |  {o.get('customerName', '')}  |  "
                       f"{o.get('menuName', '')} x{o.get('quantity', '')}  |  "
                       f"{o.get('deliveryTime', '')}")
             self.listbox.insert(tk.END, label)
